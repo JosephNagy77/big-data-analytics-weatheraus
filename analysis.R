@@ -26,18 +26,43 @@ head(weather)
 # RainTomorrow is the target, so drop rows where it is missing
 weather <- weather[!is.na(weather$RainTomorrow), ]
 
+# Season from the date. Summer is Dec-Feb in Australia.
+month <- as.numeric(substr(weather$Date, 6, 7))
+weather$Season <- ifelse(month %in% c(12, 1, 2), "Summer",
+                   ifelse(month %in% c(3, 4, 5), "Autumn",
+                   ifelse(month %in% c(6, 7, 8), "Winter", "Spring")))
+
 # Most common value in a column
 mode_value <- function(x) {
   x <- x[!is.na(x)]
+  if (length(x) == 0) {
+    return(NA)
+  }
   names(sort(table(x), decreasing = TRUE))[1]
 }
 
-# Numbers: replace NA with the mean. Text columns: replace NA with the mode.
-for (col in names(weather)) {
-  if (is.numeric(weather[[col]])) {
-    weather[[col]][is.na(weather[[col]])] <- mean(weather[[col]], na.rm = TRUE)
-  } else {
-    weather[[col]][is.na(weather[[col]])] <- mode_value(weather[[col]])
+# Fill each season on its own.
+# A missing summer temperature gets the summer mean, not the winter mean.
+# A missing text value gets the most common value in that same season.
+for (s in unique(weather$Season)) {
+  rows <- weather$Season == s
+  for (col in names(weather)) {
+    if (col %in% c("Date", "Season")) {
+      next
+    }
+    missing <- rows & is.na(weather[[col]])
+    if (is.numeric(weather[[col]])) {
+      fill <- mean(weather[[col]][rows], na.rm = TRUE)
+      if (is.nan(fill)) {
+        fill <- mean(weather[[col]], na.rm = TRUE)
+      }
+    } else {
+      fill <- mode_value(weather[[col]][rows])
+      if (is.na(fill)) {
+        fill <- mode_value(weather[[col]])
+      }
+    }
+    weather[[col]][missing] <- fill
   }
 }
 
@@ -58,12 +83,8 @@ t.test(humid_yes, humid_no, var.equal = FALSE)
 # Is the maximum temperature different across the four seasons?
 # H0: mean MaxTemp is the same in Summer, Autumn, Winter, and Spring
 # ANOVA is used because there are more than two groups
-month <- as.numeric(substr(weather$Date, 6, 7))
-season <- ifelse(month %in% c(12, 1, 2), "Summer",
-          ifelse(month %in% c(3, 4, 5), "Autumn",
-          ifelse(month %in% c(6, 7, 8), "Winter", "Spring")))
-tapply(weather$MaxTemp, season, mean)
-season_test <- aov(weather$MaxTemp ~ season)
+tapply(weather$MaxTemp, weather$Season, mean)
+season_test <- aov(MaxTemp ~ Season, data = weather)
 summary(season_test)
 TukeyHSD(season_test)
 
@@ -86,7 +107,7 @@ boxplot(Humidity3pm ~ RainTomorrow, data = weather,
 
 # Summer is the warmest season and winter is the coolest.
 # Autumn and spring look almost the same, as in the Tukey test.
-boxplot(weather$MaxTemp ~ season,
+boxplot(MaxTemp ~ Season, data = weather,
         main = "Maximum temperature by season",
         xlab = "Season",
         ylab = "Maximum temperature (C)")
@@ -96,11 +117,49 @@ boxplot(weather$MaxTemp ~ season,
 #    Training set and test (learning) set.
 # ---------------------------------------------------------------------------
 
-# 70% of the rows for training, the rest for testing
+# Test set: the same number of real Yes and No days.
+# Only 20% of the rainy days are used for testing, so most rainy days stay for training.
 set.seed(1)
-train_rows <- sample(1:nrow(weather), size = floor(0.7 * nrow(weather)))
-train_set <- weather[train_rows, ]
-test_set <- weather[-train_rows, ]
+yes_rows <- which(weather$RainTomorrow == "Yes")
+no_rows <- which(weather$RainTomorrow == "No")
+n_test_each <- floor(0.2 * length(yes_rows))
+test_rows <- c(sample(yes_rows, n_test_each), sample(no_rows, n_test_each))
+
+test_set <- weather[test_rows, ]
+train_set <- weather[-test_rows, ]
+
+# SMOTE is used only on the training rainy days. The test set is left as real rows.
+# A new rainy row is not a copy. It sits on the line between a rainy day
+# and one of the 5 rainy days closest to it.
+rain_train <- train_set[train_set$RainTomorrow == "Yes", ]
+n_extra <- sum(train_set$RainTomorrow == "No") - nrow(rain_train)
+num_cols <- names(train_set)[sapply(train_set, is.numeric)]
+
+x <- as.matrix(rain_train[, num_cols])
+sds <- apply(x, 2, sd)
+sds[sds == 0] <- 1
+xs <- scale(x, center = TRUE, scale = sds)
+
+k <- 5
+n <- nrow(xs)
+neighbors <- matrix(0L, nrow = n, ncol = k)
+b2 <- rowSums(xs^2)
+for (start in seq(1, n, by = 400)) {
+  idx <- start:min(start + 399, n)
+  a <- xs[idx, , drop = FALSE]
+  d <- outer(rowSums(a^2), b2, "+") - 2 * (a %*% t(xs))
+  d[cbind(seq_along(idx), idx)] <- Inf
+  neighbors[idx, ] <- t(apply(d, 1, function(row) order(row)[1:k]))
+}
+
+base_i <- sample.int(n, n_extra, replace = TRUE)
+nb_i <- neighbors[cbind(base_i, sample.int(k, n_extra, replace = TRUE))]
+gap <- runif(n_extra)
+new_x <- x[base_i, , drop = FALSE] + gap * (x[nb_i, , drop = FALSE] - x[base_i, , drop = FALSE])
+
+extra <- rain_train[base_i, ]
+extra[, num_cols] <- new_x
+train_set <- rbind(train_set, extra)
 
 nrow(train_set)
 nrow(test_set)
@@ -155,8 +214,8 @@ cat("\nAccuracy:", accuracy, "\n")
 
 cat("\nFindings\n")
 cat("Afternoon humidity is higher before a rainy day, and maximum temperature follows the seasons.\n")
-cat("Logistic regression was trained on 70% of the rows and tested on the rest.\n")
+cat("The test set has an equal number of real rainy and dry days.\n")
+cat("SMOTE added new rainy training rows between each rainy day and a nearby rainy day.\n")
 cat("Test accuracy is", round(accuracy * 100, 1), "%.\n")
 cat("The model caught", TP, "real rain days (TP) and missed", FN, "(FN).\n")
 cat("It also called rain on", FP, "dry days (FP).\n")
-cat("About 78% of days are dry, so accuracy stays high even when some rain days are missed.\n")
