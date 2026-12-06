@@ -47,7 +47,9 @@ mode_value <- function(x) {
 for (s in unique(weather$Season)) {
   rows <- weather$Season == s
   for (col in names(weather)) {
-    if (col %in% c("Date", "Season")) {
+    # Rainfall and Evaporation are skewed, so they are filled later
+    # with the training-set median.
+    if (col %in% c("Date", "Season", "Rainfall", "Evaporation")) {
       next
     }
     missing <- rows & is.na(weather[[col]])
@@ -124,20 +126,34 @@ weather$WindDir9am <- as.factor(weather$WindDir9am)
 weather$WindDir3pm <- as.factor(weather$WindDir3pm)
 weather$Season <- as.factor(weather$Season)
 weather$RainToday <- as.factor(weather$RainToday)
+weather$Month <- factor(as.numeric(substr(weather$Date, 6, 7)), levels = 1:12)
 
-# Test set: the same number of real Yes and No days.
-# This split ignores the date. Section 8 tests the same idea in time order.
-# Only 20% of the rainy days are used for testing, so most rainy days stay for training.
+# The test is a later block of days, in calendar order.
+# The last year is about 12% of the rows. The last two years are about 25%,
+# so the test is every day after this cutoff and training is everything before it.
+cutoff <- as.character(as.Date(max(weather$Date)) - 730)
+test_set <- weather[weather$Date > cutoff, ]
+train_set <- weather[weather$Date <= cutoff, ]
+test_share <- nrow(test_set) / nrow(weather)
+
+cat("\nFuture test cutoff:", cutoff, "\n")
+cat("Train rows:", nrow(train_set), " Test rows:", nrow(test_set), "\n")
+cat("Test share:", round(test_share, 3), "\n")
+table(test_set$RainTomorrow)
+
+# Skewed columns: one training median, then the same number on the test rows.
+for (col in c("Rainfall", "Evaporation")) {
+  fill <- median(train_set[[col]], na.rm = TRUE)
+  train_set[[col]][is.na(train_set[[col]])] <- fill
+  test_set[[col]][is.na(test_set[[col]])] <- fill
+  weather[[col]][is.na(weather[[col]])] <- fill
+}
+
+# Real earlier days, kept aside from the synthetic rows below.
+train_real <- train_set
+
+# SMOTE is used only on the training rainy days. The future test is left as real rows.
 set.seed(1)
-yes_rows <- which(weather$RainTomorrow == "Yes")
-no_rows <- which(weather$RainTomorrow == "No")
-n_test_each <- floor(0.2 * length(yes_rows))
-test_rows <- c(sample(yes_rows, n_test_each), sample(no_rows, n_test_each))
-
-test_set <- weather[test_rows, ]
-train_set <- weather[-test_rows, ]
-
-# SMOTE is used only on the training rainy days. The test set is left as real rows.
 # A new rainy row is not a copy. It sits on the line between a rainy day
 # and one of the 5 rainy days closest to it.
 rain_train <- train_set[train_set$RainTomorrow == "Yes", ]
@@ -182,7 +198,19 @@ table(test_set$RainTomorrow)
 
 # glm needs the target as 1 (Yes) and 0 (No)
 train_set$Rain <- ifelse(train_set$RainTomorrow == "Yes", 1, 0)
+train_real$Rain <- ifelse(train_real$RainTomorrow == "Yes", 1, 0)
 test_set$Rain <- ifelse(test_set$RainTomorrow == "Yes", 1, 0)
+
+# Keep factor levels the fitted model actually saw.
+fix_newdata <- function(model, new_df) {
+  for (col in names(model$xlevels)) {
+    allowed <- model$xlevels[[col]]
+    values <- as.character(new_df[[col]])
+    values[!values %in% allowed] <- allowed[1]
+    new_df[[col]] <- factor(values, levels = allowed)
+  }
+  new_df
+}
 
 # Location, wind direction, and season are added to the previous model.
 model <- glm(
@@ -190,7 +218,7 @@ model <- glm(
     WindGustSpeed + WindSpeed9am + WindSpeed3pm +
     Humidity9am + Humidity3pm + Pressure9am + Pressure3pm +
     Cloud9am + Cloud3pm + Temp9am + Temp3pm + RainToday +
-    Location + WindGustDir + WindDir9am + WindDir3pm + Season,
+    Location + WindGustDir + WindDir9am + WindDir3pm + Season + Month,
   data = train_set,
   family = binomial
 )
@@ -200,6 +228,8 @@ summary(model)
 # Probability of rain tomorrow. 0.5 and above is predicted as Yes.
 prob <- predict(model, newdata = test_set, type = "response")
 pred <- ifelse(prob >= 0.5, "Yes", "No")
+
+cat("\nSMOTE logistic, cutoff 0.5\n")
 
 # Confusion matrix: rows are the prediction, columns are the real answer
 confusion <- table(Predicted = pred, Actual = test_set$RainTomorrow)
@@ -222,51 +252,58 @@ cat("\nAccuracy:", accuracy, "\n")
 cat("Rain recall:", recall, "\n")
 cat("Rain precision:", precision, "\n")
 
-# Decision tree on the same training rows and the same test rows.
-# The lab uses ctree from the party package. That package is not available here,
-# so this uses rpart, R's decision tree.
-library(rpart)
-tree_model <- rpart(
-  RainTomorrow ~ MinTemp + MaxTemp + Rainfall + Evaporation + Sunshine +
-    WindGustSpeed + WindSpeed9am + WindSpeed3pm +
-    Humidity9am + Humidity3pm + Pressure9am + Pressure3pm +
-    Cloud9am + Cloud3pm + Temp9am + Temp3pm + RainToday,
-  data = train_set,
-  method = "class"
-)
-print(tree_model)
-plot(tree_model)
-text(tree_model, pretty = 0)
+# One model per location, so humidity and pressure can matter differently at each station.
+# Wind direction has many levels, so these models use the numeric weather columns.
+# Cutoff 0.29 was chosen on the year before the test, 2014-06-26 to 2015-06-26, by rain F1.
+loc_threshold <- 0.29
+loc_formula <- Rain ~ MinTemp + MaxTemp + Rainfall + Evaporation + Sunshine +
+  WindGustSpeed + WindSpeed9am + WindSpeed3pm +
+  Humidity9am + Humidity3pm + Pressure9am + Pressure3pm +
+  Cloud9am + Cloud3pm + Temp9am + Temp3pm + RainToday + Month
 
-tree_pred <- predict(tree_model, newdata = test_set, type = "class")
-tree_confusion <- table(Predicted = tree_pred, Actual = test_set$RainTomorrow)
-tree_confusion
+loc_prob <- rep(mean(train_real$Rain), nrow(test_set))
+n_loc_models <- 0
+for (loc in unique(test_set$Location)) {
+  tr <- train_real[train_real$Location == loc, ]
+  ti <- which(test_set$Location == loc)
+  if (sum(tr$Rain == 1) < 40 || sum(tr$Rain == 0) < 40) {
+    next
+  }
+  fit <- try(glm(loc_formula, data = tr, family = binomial,
+                 control = glm.control(maxit = 25)), silent = TRUE)
+  if (inherits(fit, "try-error")) {
+    next
+  }
+  p <- try(predict(fit, newdata = fix_newdata(fit, test_set[ti, ]), type = "response"), silent = TRUE)
+  if (inherits(p, "try-error") || anyNA(p)) {
+    next
+  }
+  loc_prob[ti] <- p
+  n_loc_models <- n_loc_models + 1
+}
 
-tree_TP <- tree_confusion["Yes", "Yes"]
-tree_FP <- tree_confusion["Yes", "No"]
-tree_TN <- tree_confusion["No", "No"]
-tree_FN <- tree_confusion["No", "Yes"]
-tree_accuracy <- (tree_TP + tree_TN) / sum(tree_confusion)
-tree_recall <- tree_TP / (tree_TP + tree_FN)
-tree_precision <- tree_TP / (tree_TP + tree_FP)
+loc_pred <- ifelse(loc_prob >= loc_threshold, "Yes", "No")
+loc_confusion <- table(Predicted = factor(loc_pred, levels = c("No", "Yes")),
+                       Actual = factor(test_set$RainTomorrow, levels = c("No", "Yes")))
+loc_confusion
 
-cat("\nDecision tree\n")
-cat("True positive  (TP):", tree_TP, "\n")
-cat("False positive (FP):", tree_FP, "\n")
-cat("True negative  (TN):", tree_TN, "\n")
-cat("False negative (FN):", tree_FN, "\n")
-cat("Accuracy:", tree_accuracy, "\n")
-cat("Rain recall:", tree_recall, "\n")
-cat("Rain precision:", tree_precision, "\n")
+loc_TP <- loc_confusion["Yes", "Yes"]
+loc_FP <- loc_confusion["Yes", "No"]
+loc_TN <- loc_confusion["No", "No"]
+loc_FN <- loc_confusion["No", "Yes"]
+loc_accuracy <- (loc_TP + loc_TN) / sum(loc_confusion)
+loc_recall <- loc_TP / (loc_TP + loc_FN)
+loc_precision <- loc_TP / (loc_TP + loc_FP)
 
-cat("\nComparison on the same balanced test\n")
-cat("Previous logistic regression: accuracy 78.2%, recall 76.9%, precision 78.9%\n")
-cat("With location, wind direction, and season: accuracy", round(accuracy * 100, 1),
-    "%, recall", round(recall * 100, 1),
-    "%, precision", round(precision * 100, 1), "%\n")
-cat("Decision tree:       accuracy", round(tree_accuracy * 100, 1),
-    "%, recall", round(tree_recall * 100, 1),
-    "%, precision", round(tree_precision * 100, 1), "%\n")
+cat("\nPer-location logistic, cutoff", loc_threshold, "\n")
+cat("Locations with their own model:", n_loc_models, "\n")
+cat("True positive  (TP):", loc_TP, "\n")
+cat("False positive (FP):", loc_FP, "\n")
+cat("True negative  (TN):", loc_TN, "\n")
+cat("False negative (FN):", loc_FN, "\n")
+cat("Accuracy:", loc_accuracy, "\n")
+cat("Rain recall:", loc_recall, "\n")
+cat("Rain precision:", loc_precision, "\n")
 
 # ---------------------------------------------------------------------------
 # 7. Findings
@@ -274,14 +311,15 @@ cat("Decision tree:       accuracy", round(tree_accuracy * 100, 1),
 
 cat("\nFindings\n")
 cat("Afternoon humidity is higher before a rainy day, and maximum temperature follows the seasons.\n")
-cat("The test set has an equal number of real rainy and dry days.\n")
-cat("SMOTE added new rainy training rows between each rainy day and a nearby rainy day.\n")
-cat("Adding location, wind direction, and season changes logistic accuracy from 78.2% to",
-    round(accuracy * 100, 1), "%.\n")
-cat("Rain recall goes from 76.9% to", round(recall * 100, 1),
-    "%, and precision goes from 78.9% to", round(precision * 100, 1), "%.\n")
-cat("The decision tree accuracy is", round(tree_accuracy * 100, 1),
-    "% and it catches", round(tree_recall * 100, 1), "% of rain days.\n")
+cat("The test is every day after", cutoff, ". That is", round(test_share * 100, 1), "% of the rows.\n")
+cat("About", round(mean(test_set$RainTomorrow == "Yes") * 100, 1), "% of those later days are rainy.\n")
+cat("The goal is to catch rainy days, so rain recall is the main measure.\n")
+cat("SMOTE logistic, cutoff 0.5, accuracy is", round(accuracy * 100, 1),
+    "%, rain recall is", round(recall * 100, 1),
+    "%, and precision is", round(precision * 100, 1), "%.\n")
+cat("Per-location logistic, cutoff 0.29, accuracy is", round(loc_accuracy * 100, 1),
+    "%, rain recall is", round(loc_recall * 100, 1),
+    "%, and precision is", round(loc_precision * 100, 1), "%.\n")
 
 # ---------------------------------------------------------------------------
 # 8. Time series
@@ -323,116 +361,70 @@ for (i in seq_along(season_effect)) {
 acf(rain_ts, lag.max = 36, main = "ACF of monthly rain rate")
 pacf(rain_ts, lag.max = 36, main = "PACF of monthly rain rate")
 
-# Forecast the last 12 months from the earlier months only.
-n_months <- length(rain_ts)
-rain_past <- ts(rain_ts[1:(n_months - 12)], frequency = 12, start = start(rain_ts))
-month_fit <- arima(rain_past, order = c(1, 0, 1),
-                    seasonal = list(order = c(1, 0, 0), period = 12))
-month_fc <- predict(month_fit, n.ahead = 12)
-plot(rain_ts, main = "Monthly rain rate: actual and ARIMA forecast",
-     ylab = "Share of days", xlab = "Year")
-lines(month_fc$pred, col = "red", lwd = 2)
-
-# Row-level test: train on days up to a cutoff, score only later days.
-# Both models below use this same future. Neither one sees those days while training.
-all_dates <- sort(unique(weather$Date))
-cutoff <- all_dates[floor(0.8 * length(all_dates))]
+# Day-level forecasts use the same future days as the logistic test.
+# History is the real earlier days at that location. SMOTE rows have no date, so they are not used.
 past <- weather[weather$Date <= cutoff, ]
 future <- weather[weather$Date > cutoff, ]
-cat("\nTime-ordered cutoff:", cutoff, "\n")
-cat("Future days:", nrow(future), "\n")
-table(future$RainTomorrow)
+answer <- factor(future$RainTomorrow, levels = c("No", "Yes"))
 
-past$Rain <- past$Rain01
-future$Rain <- future$Rain01
-time_model <- glm(
-  Rain ~ MinTemp + MaxTemp + Rainfall + Evaporation + Sunshine +
-    WindGustSpeed + WindSpeed9am + WindSpeed3pm +
-    Humidity9am + Humidity3pm + Pressure9am + Pressure3pm +
-    Cloud9am + Cloud3pm + Temp9am + Temp3pm + RainToday,
-  data = past,
-  family = binomial
-)
-time_prob <- predict(time_model, newdata = future, type = "response")
-time_pred <- ifelse(time_prob >= 0.5, "Yes", "No")
-time_confusion <- table(Predicted = time_pred, Actual = future$RainTomorrow)
-time_confusion
-time_TP <- time_confusion["Yes", "Yes"]
-time_FP <- time_confusion["Yes", "No"]
-time_TN <- time_confusion["No", "No"]
-time_FN <- time_confusion["No", "Yes"]
-time_accuracy <- (time_TP + time_TN) / sum(time_confusion)
-time_recall <- time_TP / (time_TP + time_FN)
-time_precision <- time_TP / (time_TP + time_FP)
-
-# ARIMA uses only the past sequence of rainy/dry days at that location.
-# Each test day is a one-step forecast from the days already seen.
-# A forecast of 0.5 or more is called Yes, same rule as logistic regression.
-future$arima_pred <- NA
+# Lab slides: a multivariate series measures several variables at the same time.
+# This ARIMA keeps today's humidity, pressure, rainfall, sunshine, and cloud.
+# Those values are already known on the day being scored. Tomorrow's rain is not.
+xreg_cols <- c("Humidity3pm", "Pressure3pm", "Rainfall", "Sunshine", "Cloud3pm")
+future$arimax_p <- NA
 for (loc in unique(future$Location)) {
   hist <- past[past$Location == loc, ]
   hist <- hist[order(hist$Date), ]
   idx <- which(future$Location == loc)
   idx <- idx[order(future$Date[idx])]
   y <- hist$Rain01
-  fut_y <- future$Rain01[idx]
   if (length(y) < 30) {
     p <- rep(mean(past$Rain01), length(idx))
   } else {
-    fit <- try(arima(y, order = c(1, 0, 1)), silent = TRUE)
+    fit <- try(arima(y, order = c(1, 0, 1), xreg = as.matrix(hist[, xreg_cols])), silent = TRUE)
     if (inherits(fit, "try-error")) {
       p <- rep(mean(y), length(idx))
     } else {
-      mu <- unname(fit$coef["intercept"])
-      phi <- unname(fit$coef["ar1"])
-      theta <- unname(fit$coef["ma1"])
-      y_prev <- tail(y, 1)
-      e_prev <- tail(as.numeric(residuals(fit)), 1)
-      p <- numeric(length(idx))
-      for (i in seq_along(idx)) {
-        p[i] <- mu + phi * (y_prev - mu) + theta * e_prev
-        e_prev <- fut_y[i] - p[i]
-        y_prev <- fut_y[i]
+      fc <- try(predict(fit, n.ahead = length(idx),
+                        newxreg = as.matrix(future[idx, xreg_cols])), silent = TRUE)
+      if (inherits(fc, "try-error")) {
+        p <- rep(mean(y), length(idx))
+      } else {
+        p <- as.numeric(fc$pred)
       }
     }
   }
-  future$arima_pred[idx] <- ifelse(p >= 0.5, "Yes", "No")
+  future$arimax_p[idx] <- p
 }
 
-arima_confusion <- table(Predicted = future$arima_pred, Actual = future$RainTomorrow)
-arima_confusion
-arima_TP <- arima_confusion["Yes", "Yes"]
-arima_FP <- arima_confusion["Yes", "No"]
-arima_TN <- arima_confusion["No", "No"]
-arima_FN <- arima_confusion["No", "Yes"]
-arima_accuracy <- (arima_TP + arima_TN) / sum(arima_confusion)
-arima_recall <- arima_TP / (arima_TP + arima_FN)
-arima_precision <- arima_TP / (arima_TP + arima_FP)
+future$arimax_pred <- factor(ifelse(future$arimax_p >= 0.5, "Yes", "No"), levels = c("No", "Yes"))
+arimax_confusion <- table(Predicted = future$arimax_pred, Actual = answer)
+arimax_confusion
+arimax_TP <- arimax_confusion["Yes", "Yes"]
+arimax_FP <- arimax_confusion["Yes", "No"]
+arimax_TN <- arimax_confusion["No", "No"]
+arimax_FN <- arimax_confusion["No", "Yes"]
+arimax_accuracy <- (arimax_TP + arimax_TN) / sum(arimax_confusion)
+arimax_recall <- arimax_TP / (arimax_TP + arimax_FN)
+arimax_precision <- if (arimax_TP + arimax_FP == 0) 0 else arimax_TP / (arimax_TP + arimax_FP)
 
-cat("\nLogistic regression on later days only\n")
-cat("True positive  (TP):", time_TP, "\n")
-cat("False positive (FP):", time_FP, "\n")
-cat("True negative  (TN):", time_TN, "\n")
-cat("False negative (FN):", time_FN, "\n")
-cat("Accuracy:", time_accuracy, "\n")
-cat("Rain recall:", time_recall, "\n")
-cat("Rain precision:", time_precision, "\n")
+cat("\nARIMA with today's weather on the last two years\n")
+cat("True positive  (TP):", arimax_TP, "\n")
+cat("False positive (FP):", arimax_FP, "\n")
+cat("True negative  (TN):", arimax_TN, "\n")
+cat("False negative (FN):", arimax_FN, "\n")
+cat("Accuracy:", arimax_accuracy, "\n")
+cat("Rain recall:", arimax_recall, "\n")
+cat("Rain precision:", arimax_precision, "\n")
 
-cat("\nARIMA on later days only\n")
-cat("True positive  (TP):", arima_TP, "\n")
-cat("False positive (FP):", arima_FP, "\n")
-cat("True negative  (TN):", arima_TN, "\n")
-cat("False negative (FN):", arima_FN, "\n")
-cat("Accuracy:", arima_accuracy, "\n")
-cat("Rain recall:", arima_recall, "\n")
-cat("Rain precision:", arima_precision, "\n")
-
-cat("\nComparison on days after", cutoff, "\n")
-cat("Logistic regression: accuracy", round(time_accuracy * 100, 1),
-    "%, recall", round(time_recall * 100, 1),
-    "%, precision", round(time_precision * 100, 1), "%\n")
-cat("ARIMA:               accuracy", round(arima_accuracy * 100, 1),
-    "%, recall", round(arima_recall * 100, 1),
-    "%, precision", round(arima_precision * 100, 1), "%\n")
-cat("The 78.2% logistic score was on a shuffled test with 6,375 rainy and 6,375 dry days.\n")
-cat("This test is the later calendar days, with the real mix of rainy and dry days.\n")
+cat("\nFinal comparison on days after", cutoff, "\n")
+cat("Always predicting No:       accuracy", round(mean(test_set$RainTomorrow == "No") * 100, 1), "%\n")
+cat("SMOTE logistic at 0.5:      accuracy", round(accuracy * 100, 1),
+    "%, recall", round(recall * 100, 1),
+    "%, precision", round(precision * 100, 1), "%\n")
+cat("Per-location logistic:      accuracy", round(loc_accuracy * 100, 1),
+    "%, recall", round(loc_recall * 100, 1),
+    "%, precision", round(loc_precision * 100, 1), "%\n")
+cat("ARIMA with weather:         accuracy", round(arimax_accuracy * 100, 1),
+    "%, recall", round(arimax_recall * 100, 1),
+    "%, precision", round(arimax_precision * 100, 1), "%\n")
